@@ -1,3 +1,5 @@
+# Both the client and the server use this file.
+include_guard(GLOBAL)
 include(FetchContent)
 
 # Keep the socket dependency and its generic cache options out of the core build.
@@ -18,8 +20,10 @@ function(AddJellyWebSocket)
 endfunction()
 AddJellyWebSocket()
 
-add_library(JellyGameNetwork STATIC "${CMAKE_CURRENT_LIST_DIR}/RoomTransport.cpp")
-target_link_libraries(JellyGameNetwork PUBLIC JellyGameRuntime PRIVATE ixwebsocket::ixwebsocket)
+add_library(JellyGameNetwork STATIC
+    "${CMAKE_CURRENT_LIST_DIR}/RoomTransport.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ConnectionRouter.cpp")
+target_link_libraries(JellyGameNetwork PUBLIC JellyGameCore PRIVATE ixwebsocket::ixwebsocket)
 target_compile_features(JellyGameNetwork PUBLIC cxx_std_17)
 set_target_properties(JellyGameNetwork PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(WIN32)

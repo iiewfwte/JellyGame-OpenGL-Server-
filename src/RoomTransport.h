@@ -13,6 +13,8 @@ namespace StageFive {
 using SocketId = std::uint64_t;
 inline constexpr std::size_t maxMessageBytes = 65536;
 StageAsset::Json ParseNetworkObject(const std::string& text);
+// Addresses of this device that others on its network can enter in the app.
+std::vector<std::string> LanAddresses();
 
 struct NetworkEvent {
     enum class Kind { Open, Message, Closed, Rooms, Modes, Created, Failed, Overloaded };

@@ -211,13 +211,15 @@ void OnlineGame::Receive(const NetworkEvent& event, TimePoint now)
             }
         } else if (type == "chat") {
             notice = data.value("sender", "") + " : " + data.value("content", "");
-        } else if (type == "host_assigned" && !localId.empty() && !match &&
+        } else if (type == "host_assigned" && !localId.empty() && (!match || match->Finished()) &&
             data.value("roomId", data.value("room", "")) == room) {
             const auto key = std::make_pair(data.at("matchId").get<std::string>(),
                 data.at("hostGeneration").get<Counter>());
             if (!seen.insert(key).second) {
                 return;
             }
+            // The room can start its next match while this player still reads the last results.
+            match.reset();
             try {
                 match = std::make_unique<OnlineMatch>(*transport, server, sessions, content, data, localId, now, transit);
                 notice.clear();

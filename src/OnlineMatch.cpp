@@ -48,7 +48,8 @@ OnlineMatch::OnlineMatch(RoomTransport& transport, SocketId server, ClientSessio
             throw std::invalid_argument("Invalid participant");
         }
     }
-    if (!players.count(hostId) || !players.count(localId) || players.size() < 2) {
+    // A dedicated server is a host outside the roster. Everyone then plays as a guest.
+    if (hostId.empty() || !players.count(localId) || players.size() < 2) {
         throw std::invalid_argument("Incomplete roster");
     }
     if (IsHost()) {

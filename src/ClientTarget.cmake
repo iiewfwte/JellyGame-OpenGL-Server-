@@ -10,7 +10,6 @@ target_link_libraries(JellyGameClient PUBLIC JellyGameCore)
 if(TARGET Jolt::Jolt)
     include("${CMAKE_CURRENT_LIST_DIR}/NetworkTarget.cmake")
     target_sources(JellyGameClient PRIVATE
-        "${CMAKE_CURRENT_LIST_DIR}/ConnectionRouter.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/OnlineMatch.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/OnlineGame.cpp")
     target_link_libraries(JellyGameClient PRIVATE JellyGameNetwork)

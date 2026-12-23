@@ -79,11 +79,10 @@ struct Interface {
     }
 };
 
-Interface FindInterface(std::uint32_t server)
+// Ethernet and Wi-Fi only. VPN and tunnel adapters do not lead to the local network.
+std::vector<Interface> Interfaces()
 {
-    if (server == loopback) {
-        return {loopback, 0xffffffffu};
-    }
+    std::vector<Interface> result;
 #ifdef _WIN32
     ULONG size = 0;
     GetAdaptersAddresses(AF_INET, 0, nullptr, nullptr, &size);
@@ -101,10 +100,7 @@ Interface FindInterface(std::uint32_t server)
                     continue;
                 }
                 const auto ip = reinterpret_cast<sockaddr_in*>(a->Address.lpSockaddr)->sin_addr.s_addr;
-                Interface lan{ntohl(ip), 0xffffffffu << (32 - length)};
-                if (lan.Contains(server)) {
-                    return lan;
-                }
+                result.push_back({ntohl(ip), 0xffffffffu << (32 - length)});
             }
         }
     }
@@ -121,15 +117,33 @@ Interface FindInterface(std::uint32_t server)
             if (name.rfind("eth", 0) && name.rfind("en", 0) && name.rfind("wl", 0)) {
                 continue;
             }
-            Interface lan{ntohl(reinterpret_cast<sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr),
-                ntohl(reinterpret_cast<sockaddr_in*>(item->ifa_netmask)->sin_addr.s_addr)};
-            if (lan.Contains(server)) {
-                return lan;
-            }
+            result.push_back({ntohl(reinterpret_cast<sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr),
+                ntohl(reinterpret_cast<sockaddr_in*>(item->ifa_netmask)->sin_addr.s_addr)});
         }
     }
 #endif
+    return result;
+}
+
+Interface FindInterface(std::uint32_t server)
+{
+    if (server == loopback) {
+        return {loopback, 0xffffffffu};
+    }
+    for (const auto& lan : Interfaces()) {
+        if (lan.Contains(server)) {
+            return lan;
+        }
+    }
     return {};
+}
+
+std::string Text(std::uint32_t ip)
+{
+    in_addr address{};
+    address.s_addr = htonl(ip);
+    char text[INET_ADDRSTRLEN]{};
+    return inet_ntop(AF_INET, &address, text, sizeof(text)) ? text : "";
 }
 
 Json ParseFrame(const std::string& text)
@@ -228,6 +242,18 @@ Json ParseNetworkObject(const std::string& text)
     } catch (const std::length_error&) {
         return {};
     }
+}
+
+std::vector<std::string> LanAddresses()
+{
+    std::vector<std::string> result;
+    for (const auto& lan : Interfaces()) {
+        const auto text = Text(lan.ip);
+        if (PrivateAddress(lan.ip) && !text.empty()) {
+            result.push_back(text);
+        }
+    }
+    return result;
 }
 
 class RoomTransport::State {
@@ -377,10 +403,8 @@ std::optional<std::string> RoomTransport::Listen()
     if (!state->lan.ip || state->listener) {
         return {};
     }
-    in_addr ip{};
-    ip.s_addr = htonl(state->lan.ip);
-    char address[INET_ADDRSTRLEN]{};
-    if (!inet_ntop(AF_INET, &ip, address, sizeof(address))) {
+    const auto address = Text(state->lan.ip);
+    if (address.empty()) {
         return {};
     }
     auto listener = std::make_unique<ix::WebSocketServer>(0, address, 16, 32, 3, AF_INET, 2, 1);
@@ -403,7 +427,7 @@ std::optional<std::string> RoomTransport::Listen()
         return {};
     }
     state->listener = std::move(listener);
-    return std::string(address) + ":" + std::to_string(state->listener->getPort());
+    return address + ":" + std::to_string(state->listener->getPort());
 }
 
 SocketId RoomTransport::ConnectDirect(const std::string& address)
