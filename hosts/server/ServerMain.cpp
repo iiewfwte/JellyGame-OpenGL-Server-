@@ -65,8 +65,7 @@ int main(int argc, char** argv)
 {
     try {
         JellyServer::ServerSettings settings;
-        settings.room.id = "server-1";
-        settings.room.modes = {"classic"};
+        settings.room.modes = {"classic", "eat_battle", "survival", "color_paint"};
         std::filesystem::path content;
         for (int i = 1; i < argc; i += 2) {
             const auto option = std::filesystem::path(argv[i]).u8string();

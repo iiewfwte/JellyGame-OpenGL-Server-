@@ -6,6 +6,9 @@
 #include <ixwebsocket/IXWebSocket.h>
 
 #include <algorithm>
+#include <atomic>
+#include <fstream>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -39,7 +42,6 @@ ServerSettings Settings()
     ServerSettings settings;
     settings.host = "127.0.0.1";
     settings.port = 0;
-    settings.room.id = "server-1";
     settings.room.modes = {"classic"};
     settings.room.readyDelay = 50ms;
     settings.room.votingTime = 3s;
@@ -68,7 +70,7 @@ struct App {
         Step();
     }
 
-    void EnterRoom(int port)
+    void OpenList(int port)
     {
         game.panel.action = "open";
         Step();
@@ -79,8 +81,22 @@ struct App {
         }
         Press("list");
         Until([&] { return game.panel.detail == "server-1"; }, "room list");
+    }
+
+    void Join(const std::string& room)
+    {
+        for (int i = 0; i < 20 && game.panel.detail != room; ++i) {
+            Press("next");
+        }
+        Check(game.panel.detail == room, room + " is not listed");
         Press("join");
-        Until([&] { return game.panel.title == "server-1  /  waiting"; }, "join");
+        Until([&] { return game.panel.title == room + "  /  waiting"; }, "join");
+    }
+
+    void EnterRoom(int port)
+    {
+        OpenList(port);
+        Join("server-1");
     }
 
     template <typename Condition>
@@ -179,6 +195,10 @@ public:
         socket.setUrl("ws://127.0.0.1:" + std::to_string(port) + path);
         socket.disableAutomaticReconnection();
         socket.setOnMessageCallback([this](const ix::WebSocketMessagePtr& message) {
+            while (frozen) {
+                // The socket is read by this thread, so nothing is taken from it meanwhile.
+                std::this_thread::sleep_for(5ms);
+            }
             std::lock_guard<std::mutex> lock(mutex);
             if (message->type == ix::WebSocketMessageType::Open) {
                 open = true;
@@ -192,7 +212,11 @@ public:
         socket.start();
         Wait([&] { return Get(open) || Get(closed); }, "connection");
     }
-    ~Raw() { socket.stop(); }
+    ~Raw()
+    {
+        frozen = false;
+        socket.stop();
+    }
 
     void Send(const Json& message) { socket.sendText(message.dump()); }
     void Text(const std::string& text) { socket.sendText(text); }
@@ -202,9 +226,9 @@ public:
         Send({{"type", "join"}, {"room", room}, {"nickname", name}, {"hostProtocol", 1}, {"mapVersion", "stage9"}});
     }
 
-    std::string Welcome()
+    std::string Welcome(const std::string& room = "server-1")
     {
-        Join();
+        Join("RAW", room);
         return Next("welcome").at("playerId");
     }
 
@@ -233,6 +257,7 @@ public:
     }
 
     bool Closed() { return Get(closed); }
+    std::atomic<bool> frozen{false};
     ix::WebSocket socket;
 
 private:
@@ -245,6 +270,27 @@ private:
     std::mutex mutex;
     std::vector<Json> messages;
     bool open = false, closed = false;
+};
+
+// Sends pings for a client that has nothing else to do and returns how often states arrived.
+struct Watch {
+    explicit Watch(Raw& client) : client(client) {}
+
+    void Step()
+    {
+        client.Send({{"type", "ping"}, {"clientTimeMs", 1}});
+        client.Next("world_snapshot");
+        const auto now = Clock::now();
+        if (count++) {
+            longest = std::max(longest, std::chrono::duration_cast<std::chrono::milliseconds>(now - last));
+        }
+        last = now;
+    }
+
+    Raw& client;
+    TimePoint last;
+    int count = 0;
+    std::chrono::milliseconds longest{};
 };
 
 Json Assign(Raw& a, Raw& b)
@@ -263,6 +309,356 @@ Json Assign(Raw& a, Raw& b)
 Json ForMatch(const Json& assignment, const std::string& type)
 {
     return {{"type", type}, {"matchId", assignment.at("matchId")}, {"hostGeneration", assignment.at("hostGeneration")}};
+}
+
+void Begin(Raw& a, Raw& b)
+{
+    const auto assignment = Assign(a, b);
+    for (auto* client : {&a, &b}) {
+        client->Send(ForMatch(assignment, "world_ready"));
+    }
+    for (auto* client : {&a, &b}) {
+        client->Next("match_start");
+    }
+}
+
+struct Web {
+    explicit Web(int port) : address("http://127.0.0.1:" + std::to_string(port)) {}
+
+    Json Rooms() { return Json::parse(http.get(address + "/api/rooms", http.createRequest())->body).at("rooms"); }
+
+    // The ID of the new room, or the status code if there is none.
+    std::string Create()
+    {
+        const auto response = http.post(address + "/api/rooms", std::string("{}"), http.createRequest());
+        return response->statusCode == 200 ? Json::parse(response->body).at("room").at("id").get<std::string>() :
+            std::to_string(response->statusCode);
+    }
+
+    std::size_t Players(const std::string& id)
+    {
+        for (const auto& room : Rooms()) {
+            if (room.at("id") == id) {
+                return room.at("gamePlayers");
+            }
+        }
+        throw std::runtime_error(id + " is not listed");
+    }
+
+    ix::HttpClient http;
+    const std::string address;
+};
+
+// Four rooms play the four modes at the same time, with two apps in each.
+void FourModes(const ContentSource& content, const Json& play)
+{
+    auto settings = Settings();
+    settings.room.modes = {"classic", "eat_battle", "survival", "color_paint"};
+    // Eight apps take turns on this one thread, and each stops the others while it loads a map.
+    settings.room.votingTime = 20s;
+    settings.matchSeconds = 4;
+    RoomServer server(content, settings);
+    struct Pair {
+        std::string room, mode, matchId, result;
+        std::unique_ptr<App> apps[2];
+        std::set<JellyCore::Counter> ticks;
+        int stage = 0;
+        bool moved = false;
+    };
+    std::vector<Pair> pairs(settings.room.modes.size());
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        auto& pair = pairs[i];
+        pair.room = "server-" + std::to_string(i + 1);
+        pair.mode = settings.room.modes[i];
+        for (auto& app : pair.apps) {
+            app = std::make_unique<App>(content, play);
+            app->OpenList(server.Port());
+        }
+        if (i) {
+            pair.apps[0]->Press("create");
+            pair.apps[0]->Until([&] { return pair.apps[0]->game.panel.detail == pair.room; }, "new room");
+        }
+        pair.apps[0]->Join(pair.room);
+        pair.apps[1]->Press("refresh");
+        pair.apps[1]->Until([&] { return pair.apps[1]->game.panel.buttons.size() > 1; }, "refreshed list");
+        pair.apps[1]->Join(pair.room);
+        // Everyone who already joined has to stay connected.
+        for (std::size_t j = 0; j <= i; ++j) {
+            pairs[j].apps[0]->Step();
+            pairs[j].apps[1]->Step();
+        }
+    }
+    for (auto& pair : pairs) {
+        for (auto& app : pair.apps) {
+            app->Press("ready");
+        }
+    }
+    int together = 0;
+    Wait([&] {
+        int playing = 0;
+        for (auto& pair : pairs) {
+            const auto both = [&](const auto& condition) {
+                return condition(*pair.apps[0]) && condition(*pair.apps[1]);
+            };
+            for (int i = 0; i < 2; ++i) {
+                StageTwo::Input input;
+                input.axes = {i ? 1.0f : -1.0f, 0};
+                pair.apps[i]->Step(input);
+                const auto& panel = pair.apps[i]->game.panel;
+                Check(panel.title.rfind("LAN", 0) != 0 && panel.notice != "MATCH ABORTED",
+                    pair.mode + " failed: " + panel.notice);
+            }
+            if (pair.stage == 0 && both([&](App& app) { return app.game.panel.title == pair.room + "  /  voting"; })) {
+                pair.apps[0]->Press(pair.mode);
+                pair.apps[1]->Press(pair.mode);
+                pair.stage = 1;
+            } else if (pair.stage == 1 && both([](App& app) { return app.game.panel.playing; })) {
+                pair.matchId = pair.apps[0]->sessions.Snapshot()->matchId;
+                pair.stage = 2;
+            } else if (pair.stage == 2) {
+                const auto* a = pair.apps[0]->sessions.Snapshot();
+                const auto* b = pair.apps[1]->sessions.Snapshot();
+                playing += both([](App& app) { return app.game.panel.playing; });
+                if (a && b) {
+                    Check(a->matchId == pair.matchId && b->matchId == pair.matchId && a->mode == pair.mode &&
+                        a->players.size() == 2, "Rooms are mixed up");
+                    pair.ticks.insert(a->tick);
+                    pair.moved |= a->players[0].lastSequence > 10 && a->players[1].lastSequence > 10;
+                }
+                if (both([](App& app) { return app.game.panel.title == "RESULTS"; })) {
+                    Check(Encode(*a->result) == Encode(*b->result) && a->result->standings.size() == 2,
+                        "Different results");
+                    pair.result = a->result->reason;
+                    pair.stage = 3;
+                }
+            }
+        }
+        together = std::max(together, playing);
+        return std::all_of(pairs.begin(), pairs.end(), [](const auto& pair) { return pair.stage == 3; });
+    }, "four matches", 40s);
+    for (const auto& pair : pairs) {
+        Check(pair.moved && pair.matchId == pair.room + "-1" && pair.ticks.size() > 20, "Incomplete match " + pair.mode);
+        std::cout << pair.matchId << " " << pair.mode << ": " << pair.result << ", " << pair.ticks.size() << " states\n";
+    }
+    Check(together == 4, "The matches did not run at the same time");
+}
+
+void Rooms(const ContentSource& content)
+{
+    auto settings = Settings();
+    settings.maxRooms = 3;
+    settings.emptyRoomLimit = 1500ms;
+    settings.matchSeconds = 60;
+    RoomServer server(content, settings);
+    const auto port = server.Port();
+    Web web(port);
+    Check(web.Create() == "server-2" && web.Create() == "server-3" && web.Rooms().size() == 3, "Rooms not created");
+    // At the limit a room nobody entered is offered again. Without one the request is refused.
+    Check(web.Create() == "server-1" && web.Rooms().size() == 3, "Empty room not reused");
+    std::vector<std::unique_ptr<Raw>> clients;
+    std::set<std::string> players;
+    const auto keep = [&] {
+        for (auto& client : clients) {
+            client->Send({{"type", "ping"}, {"clientTimeMs", 1}});
+        }
+    };
+    for (const char* room : {"server-1", "server-2", "server-3", "server-2"}) {
+        clients.push_back(std::make_unique<Raw>(port));
+        players.insert(clients.back()->Welcome(room));
+    }
+    Check(players.size() == 4 && web.Create() == "503", "Room limit ignored");
+
+    // Chat stays in its room.
+    clients[0]->Send({{"type", "chat"}, {"content", "one"}});
+    clients[1]->Send({{"type", "chat"}, {"content", "two"}});
+    Check(clients[3]->Next("chat").at("content") == "two" && clients[0]->Next("chat").at("content") == "one",
+        "Chat reached another room");
+
+    // A room with players stays. An empty one closes, except for the first.
+    clients[2].reset();
+    clients[0].reset();
+    clients.erase(clients.begin());
+    clients.erase(clients.begin() + 1);
+    Wait([&] {
+        keep();
+        std::this_thread::sleep_for(20ms);
+        return web.Rooms().size() == 2;
+    }, "empty room closed");
+    Check(web.Players("server-1") == 0 && web.Players("server-2") == 2, "Wrong room closed");
+    Raw old(port);
+    old.Join("RAW", "server-3");
+    Check(old.Next("error").at("code") == "room_not_found", "Joined a closed room");
+    Check(web.Create() == "server-4", "Room number used again");
+
+    // Everyone leaves a running match. Its room closes too.
+    Begin(*clients[0], *clients[1]);
+    clients[0]->Next("world_snapshot");
+    clients.clear();
+    Wait([&] {
+        std::this_thread::sleep_for(20ms);
+        return web.Rooms().size() == 1;
+    }, "abandoned match closed");
+
+    // Requests that arrive together get different rooms.
+    std::vector<std::future<std::string>> requests;
+    for (int i = 0; i < 2; ++i) {
+        requests.push_back(std::async(std::launch::async, [&] { return Web(port).Create(); }));
+    }
+    Check(requests[0].get() != requests[1].get(), "Two requests got one room");
+}
+
+// Whatever happens in one room or to one client, a match in another room goes on evenly.
+void Isolation(const std::filesystem::path& root)
+{
+    std::atomic<bool> broken{false}, failing{false};
+    const ContentSource content([&](const std::filesystem::path& path) {
+        if (broken && path != "play.json") {
+            throw std::runtime_error("Cannot read " + path.u8string());
+        }
+        return std::unique_ptr<std::istream>(std::make_unique<std::ifstream>(root / path, std::ios::binary));
+    });
+    auto settings = Settings();
+    settings.matchSeconds = 60;
+    settings.idleLimit = 3s;
+    std::mutex logMutex;
+    std::vector<std::string> lines;
+    RoomServer server(content, settings, [&](const std::string& line) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        lines.push_back(line);
+        if (failing && line == "server-3: voting") {
+            failing = false;
+            throw std::runtime_error("test error");
+        }
+    });
+    const auto logged = [&](const std::string& text) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        return std::any_of(lines.begin(), lines.end(), [&](const auto& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    const auto port = server.Port();
+    Web web(port);
+    Raw a(port), b(port);
+    a.Welcome();
+    b.Welcome();
+    Begin(a, b);
+    // Watches the first room for the whole test.
+    std::atomic<bool> done{false};
+    auto steady = std::async(std::launch::async, [&] {
+        Watch watch(a), other(b);
+        while (!done) {
+            watch.Step();
+            other.Step();
+        }
+        return std::make_pair(std::max(watch.longest, other.longest), watch.count);
+    });
+    try {
+        // The server cannot read the map of the second room. The players stay and can try again.
+        Check(web.Create() == "server-2", "Second room missing");
+        Raw c(port), d(port);
+        c.Welcome("server-2");
+        d.Welcome("server-2");
+        broken = true;
+        Assign(c, d);
+        Check(c.Next("match_aborted").at("reason") == "server_error", "Map error not reported");
+        c.Phase("waiting");
+        d.Next("match_aborted");
+        d.Phase("waiting");
+        broken = false;
+        Begin(c, d);
+        c.Next("world_snapshot");
+
+        // An unexpected error resets the third room only.
+        Check(web.Create() == "server-3", "Third room missing");
+        Raw e(port), f(port);
+        e.Welcome("server-3");
+        f.Welcome("server-3");
+        failing = true;
+        e.Send({{"type", "ready_vote"}, {"ready", true}});
+        f.Send({{"type", "ready_vote"}, {"ready", true}});
+        Wait([&] { return e.Closed() && f.Closed(); }, "broken room reset");
+        Check(logged("server-3: reset after an error: test error") && web.Players("server-3") == 0,
+            "Broken room not reset");
+        Raw g(port);
+        g.Welcome("server-3");
+
+        // Clients that send nonsense lose their connection.
+        const auto expel = [&](const std::string& reason, const auto& act) {
+            Raw client(port);
+            client.Welcome("server-3");
+            act(client);
+            Wait([&] { return client.Closed(); }, reason);
+            Check(reason.empty() || logged(reason), "Not logged: " + reason);
+        };
+        expel("too many invalid messages", [](Raw& client) {
+            for (int i = 0; i < 20; ++i) {
+                client.Text(R"({"type":"ready_vote","ready":1})");
+            }
+        });
+        expel("too many messages", [](Raw& client) {
+            // The pause keeps the test independent of how fast the server empties its queue.
+            for (int i = 0; i < 501; ++i) {
+                client.Text(R"({"type":"unknown"})");
+                if (i % 100 == 99) {
+                    std::this_thread::sleep_for(20ms);
+                }
+            }
+        });
+        expel("", [](Raw& client) {
+            client.Text(R"({"type":"chat","content":")" + std::string(StageFive::maxMessageBytes, 'x') + "\"}");
+        });
+        Raw badName(port);
+        badName.Join("A\nB", "server-3");
+        Check(badName.Next("error").at("code") == "invalid_nickname", "Control character accepted");
+
+        // One player of the second room freezes. Its partner keeps playing and sees it leave.
+        d.frozen = true;
+        const auto begin = Clock::now();
+        auto partner = Watch(c);
+        while (web.Players("server-2") == 2) {
+            partner.Step();
+            Check(Clock::now() - begin < 8s, "Frozen client not removed");
+        }
+        const auto idle = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin);
+        d.frozen = false;
+        std::cout << "frozen client removed after " << idle.count() << " ms, partner's longest state gap "
+                  << partner.longest.count() << " ms\n";
+        Check(partner.longest < 500ms, "A frozen client slowed its partner");
+    } catch (...) {
+        done = true;
+        steady.wait();
+        throw;
+    }
+    done = true;
+    const auto [longest, states] = steady.get();
+    std::cout << "first room: " << states << " states, longest gap " << longest.count() << " ms\n";
+    Check(longest < 500ms, "Another room slowed the first");
+}
+
+// A client that sends but never reads fills its socket. It must not hold up the others.
+void UnreadStates(const ContentSource& content)
+{
+    auto settings = Settings();
+    settings.matchSeconds = 60;
+    RoomServer server(content, settings);
+    Web web(server.Port());
+    Raw a(server.Port()), b(server.Port());
+    a.Welcome();
+    b.Welcome();
+    Begin(a, b);
+    b.frozen = true;
+    const auto begin = Clock::now();
+    Watch watch(a);
+    while (web.Players("server-1") == 2) {
+        watch.Step();
+        // Still sending, so the server cannot tell from silence.
+        b.socket.sendText(R"({"type":"ping","clientTimeMs":1})");
+        Check(Clock::now() - begin < 20s, "Client that does not read was not removed");
+    }
+    const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin);
+    std::cout << "client that does not read removed after " << time.count() << " ms, longest gap "
+              << watch.longest.count() << " ms\n";
+    Check(watch.longest < 500ms, "A client that does not read slowed the other");
 }
 
 void Refusals(const ContentSource& content)
@@ -435,17 +831,29 @@ void Interruptions(const ContentSource& content)
 int main(int argc, char** argv)
 {
     try {
-        Check(argc == 2 && ix::initNetSystem(), "Expected content");
-        const ContentSource content(std::filesystem::u8path(argv[1]));
-        TwoApps(content, content.ReadJson("play.json"));
-        Refusals(content);
-        NextMatchFromResults(content, content.ReadJson("play.json"));
-        Interruptions(content);
-        std::cout << "LAN addresses:";
-        for (const auto& address : StageFive::LanAddresses()) {
-            std::cout << ' ' << address;
+        Check(argc == 3 && ix::initNetSystem(), "Expected content and a part of the test");
+        const auto root = std::filesystem::u8path(argv[1]);
+        const ContentSource content(root);
+        const auto play = content.ReadJson("play.json");
+        const std::string part = argv[2];
+        if (part == "match") {
+            TwoApps(content, play);
+        } else if (part == "results") {
+            NextMatchFromResults(content, play);
+        } else if (part == "messages") {
+            Refusals(content);
+            Interruptions(content);
+        } else if (part == "modes") {
+            FourModes(content, play);
+        } else if (part == "rooms") {
+            Rooms(content);
+        } else if (part == "isolation") {
+            Isolation(root);
+        } else if (part == "unread") {
+            UnreadStates(content);
+        } else {
+            Check(false, "Unknown part");
         }
-        std::cout << '\n';
         ix::uninitNetSystem();
         std::cout << "Room server passed\n";
         return 0;

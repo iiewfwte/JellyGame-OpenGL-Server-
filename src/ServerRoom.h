@@ -46,6 +46,9 @@ public:
 
     std::optional<TimePoint> Deadline() const { return rules.Deadline(); }
     Json Summary() const;
+    bool Empty() const { return rules.Members().empty(); }
+    // True once nothing of an earlier match is left, so destroying the room does not wait.
+    bool Settled() const { return !match && stopping.empty(); }
 
 private:
     struct Match {

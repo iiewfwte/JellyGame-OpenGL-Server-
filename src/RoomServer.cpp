@@ -15,6 +15,7 @@
 #include <ixwebsocket/IXNetSystem.h>
 
 #include <algorithm>
+#include <future>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -26,8 +27,12 @@ using Json = StageAsset::Json;
 using Clock = std::chrono::steady_clock;
 
 namespace {
-constexpr std::size_t maxConnections = 64;
+// Leaves room for HTTP requests while every seat of the default 16 rooms is taken.
+constexpr std::size_t maxConnections = 96;
 constexpr int maxWaiting = 256;
+// A client sends about 50 inputs a second. After a stall several seconds of them arrive at once.
+constexpr int maxMessagesPerSecond = 500;
+constexpr int maxFaults = 20;
 constexpr std::size_t maxNameBytes = 32;
 constexpr int pingSeconds = 5;
 
@@ -76,6 +81,14 @@ ix::HttpResponsePtr Respond(int status, const std::string& description, const Js
         ix::WebSocketHttpHeaders{{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}}, body.dump());
 }
 
+// Names go to the console and to every player, so control characters are not allowed.
+bool ValidName(const std::string& name)
+{
+    return !name.empty() && name.size() <= maxNameBytes && std::none_of(name.begin(), name.end(), [](char c) {
+        return static_cast<unsigned char>(c) < 0x20 || c == 0x7f;
+    });
+}
+
 std::string Path(const std::string& uri)
 {
     return uri.substr(0, uri.find('?'));
@@ -86,16 +99,14 @@ class RoomServer::State {
 public:
     State(StageAsset::ContentSource source, ServerSettings options, Log sink)
         : settings(std::move(options)), log(sink ? std::move(sink) : [](const std::string&) {}),
-          server(settings.port, settings.host, 16, maxConnections, AF_INET, 5, 3)
+          content(std::move(source)), server(settings.port, settings.host, 16, maxConnections, AF_INET, 5, 3)
     {
-        MatchOptions match;
-        match.fixedSeconds = source.ReadJson("play.json").at("fixedSeconds").get<double>();
+        match.fixedSeconds = content.ReadJson("play.json").at("fixedSeconds").get<double>();
         match.limitSeconds = settings.matchSeconds;
         modes = {{"modes", Json::array()}};
         for (const auto& mode : settings.room.modes) {
             modes["modes"].push_back({{"id", mode}});
         }
-        ServerRoom::Callbacks callbacks;
         callbacks.send = [this](const std::string& playerId, const OutgoingMessage& message) {
             const auto found = players.find(playerId);
             if (found != players.end()) {
@@ -110,9 +121,7 @@ public:
             changed.notify_one();
         };
         callbacks.log = log;
-        const auto id = settings.room.id;
-        rooms.emplace(id, std::make_unique<ServerRoom>(
-            settings.room, std::random_device{}(), std::move(source), match, std::move(callbacks)));
+        OpenRoom(firstRoom, Clock::now());
         Publish();
         Listen();
         thread = std::thread([this] {
@@ -142,21 +151,30 @@ public:
 
 private:
     using Connection = std::shared_ptr<ClientConnection>;
-    enum class Kind { Opened, Message, Closed };
+    enum class Kind { Opened, Message, Closed, CreateRoom };
 
     struct Event {
         Kind kind;
         Connection connection;
         Json message;
         TimePoint received = Clock::now();
+        // Receives the summary of the new room, or null if there is no space for one.
+        std::optional<std::promise<Json>> created;
     };
 
     struct Client {
         Connection connection;
         std::string playerId;
-        ServerRoom* room = nullptr;
-        TimePoint lastReceived;
+        // Empty until the player has joined.
+        std::string room;
+        TimePoint lastReceived, second;
+        int inSecond = 0, faults = 0;
         bool closing = false;
+    };
+
+    struct Room {
+        std::unique_ptr<ServerRoom> room;
+        TimePoint lastUsed;
     };
 
     void Listen()
@@ -186,10 +204,23 @@ private:
         if (get && path == "/api/modes") {
             return Respond(200, "OK", modes);
         }
-        if (path == "/api/rooms" && (get || request.method == "POST")) {
+        if (path == "/api/rooms" && get) {
             std::lock_guard<std::mutex> lock(mutex);
-            // There is one room for now. A request to create one leads to it.
-            return Respond(200, "OK", get ? Json{{"rooms", roomList}} : Json{{"room", roomList.at(0)}});
+            return Respond(200, "OK", {{"rooms", roomList}});
+        }
+        if (path == "/api/rooms" && request.method == "POST") {
+            Event event{Kind::CreateRoom, {}, {}};
+            auto created = event.created.emplace().get_future();
+            Json room;
+            try {
+                if (Push(std::move(event)) && created.wait_for(2s) == std::future_status::ready) {
+                    room = created.get();
+                }
+            } catch (const std::future_error&) {
+                // The server stopped before it reached the request.
+            }
+            return room.is_null() ? Respond(503, "Service Unavailable", {{"error", "too_many_rooms"}}) :
+                Respond(200, "OK", {{"room", std::move(room)}});
         }
         return Respond(404, "Not Found", {{"error", "not_found"}});
     }
@@ -239,13 +270,18 @@ private:
         });
     }
 
-    void Push(Event event)
+    // Returns false once the server is stopping. Nobody would handle the event.
+    bool Push(Event event)
     {
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (stopping) {
+                return false;
+            }
             inbox.push_back(std::move(event));
         }
         changed.notify_one();
+        return true;
     }
 
     void Run()
@@ -258,6 +294,8 @@ private:
                     return stopping || woken || !inbox.empty();
                 });
                 if (stopping) {
+                    // Ends the wait of requests for a room.
+                    inbox.clear();
                     break;
                 }
                 woken = false;
@@ -267,15 +305,13 @@ private:
                 Handle(event);
             }
             const auto now = Clock::now();
-            for (const auto& [id, room] : rooms) {
-                room->Update(now);
-            }
+            CheckRooms(now);
             CheckClients(now);
             Publish();
         }
         const auto now = Clock::now();
         for (const auto& [id, room] : rooms) {
-            room->Close("server_stopping", now);
+            room.room->Close("server_stopping", now);
         }
         for (const auto& [id, client] : clients) {
             client.connection->Close();
@@ -293,17 +329,91 @@ private:
     {
         auto next = Clock::now() + 1s;
         for (const auto& [id, room] : rooms) {
-            if (const auto deadline = room->Deadline()) {
+            if (const auto deadline = room.room->Deadline()) {
                 next = std::min(next, *deadline);
             }
         }
         return next;
     }
 
+    ServerRoom& OpenRoom(const std::string& id, TimePoint now)
+    {
+        auto rules = settings.room;
+        rules.id = id;
+        auto room = std::make_unique<ServerRoom>(
+            std::move(rules), std::random_device{}(), content, match, callbacks);
+        return *(rooms[id] = {std::move(room), now}).room;
+    }
+
+    Json CreateRoom(TimePoint now)
+    {
+        if (rooms.size() < settings.maxRooms) {
+            // A number is never used again, so an old room list cannot lead into someone else's room.
+            const auto id = roomPrefix + std::to_string(++lastRoom);
+            log(id + ": created");
+            return OpenRoom(id, now).Summary();
+        }
+        // Rooms that were requested but never entered must not lock everyone else out.
+        const auto unused = std::find_if(rooms.begin(), rooms.end(), [](const auto& item) {
+            return item.second.room->Empty();
+        });
+        if (unused == rooms.end()) {
+            return {};
+        }
+        unused->second.lastUsed = now;
+        return unused->second.room->Summary();
+    }
+
+    void CheckRooms(TimePoint now)
+    {
+        std::vector<std::string> unused;
+        std::vector<std::string> ids;
+        for (const auto& [id, room] : rooms) {
+            ids.push_back(id);
+        }
+        for (const auto& id : ids) {
+            Guard(id, now, [&](ServerRoom& room) { room.Update(now); });
+            auto& entry = rooms.at(id);
+            if (!entry.room->Empty()) {
+                entry.lastUsed = now;
+            } else if (id != firstRoom && now - entry.lastUsed >= settings.emptyRoomLimit && entry.room->Settled()) {
+                unused.push_back(id);
+            }
+        }
+        for (const auto& id : unused) {
+            rooms.erase(id);
+            log(id + ": closed, nobody is in it");
+        }
+    }
+
+    // An unexpected error ends only the room it happened in.
+    template <typename Action>
+    bool Guard(const std::string& id, TimePoint now, const Action& action)
+    {
+        try {
+            action(*rooms.at(id).room);
+            return true;
+        } catch (const std::exception& error) {
+            log(id + ": reset after an error: " + error.what());
+        }
+        for (auto& [number, client] : clients) {
+            if (client.room == id) {
+                client.room.clear();
+                Disconnect(client, now, "room error");
+            }
+        }
+        OpenRoom(id, now);
+        return false;
+    }
+
     void Handle(Event& event)
     {
-        const auto id = event.connection->id;
         const auto now = Clock::now();
+        if (event.kind == Kind::CreateRoom) {
+            event.created->set_value(CreateRoom(now));
+            return;
+        }
+        const auto id = event.connection->id;
         if (event.kind == Kind::Opened) {
             Client client;
             client.connection = std::move(event.connection);
@@ -326,16 +436,36 @@ private:
             return;
         }
         client.lastReceived = event.received;
-        try {
-            if (client.room) {
-                client.room->Receive(client.playerId, event.message, event.received, now);
-            } else if (event.message.at("type") == "join") {
-                Join(client, event.message, now);
+        if (event.received - client.second >= 1s) {
+            client.second = event.received;
+            client.inSecond = 0;
+        }
+        if (++client.inSecond > maxMessagesPerSecond) {
+            Disconnect(client, now, "too many messages");
+            return;
+        }
+        std::string fault;
+        const auto receive = [&](const auto& action) {
+            try {
+                action();
+            } catch (const Json::exception& error) {
+                fault = error.what();
+            } catch (const std::invalid_argument& error) {
+                fault = error.what();
             }
-        } catch (const Json::exception& error) {
-            log("ignored message: " + std::string(error.what()));
-        } catch (const std::invalid_argument& error) {
-            log("ignored message: " + std::string(error.what()));
+        };
+        if (!client.room.empty()) {
+            Guard(std::string(client.room), now, [&](ServerRoom& room) {
+                receive([&] { room.Receive(client.playerId, event.message, event.received, now); });
+            });
+        } else if (event.message.at("type") == "join") {
+            receive([&] { Join(client, event.message, now); });
+        }
+        if (!fault.empty()) {
+            log("ignored message: " + fault);
+            if (++client.faults >= maxFaults && !client.closing) {
+                Disconnect(client, now, "too many invalid messages");
+            }
         }
     }
 
@@ -347,22 +477,25 @@ private:
             client.connection->Send({std::make_shared<const std::vector<std::string>>(1, body.dump()), false});
             Disconnect(client, now, code);
         };
-        const auto room = rooms.find(message.at("room").get<std::string>());
+        const auto roomId = message.at("room").get<std::string>();
         const auto name = message.at("nickname").get<std::string>();
         if (message.at("hostProtocol") != 1 || message.at("mapVersion") != "stage9") {
             refuse("unsupported_client");
-        } else if (room == rooms.end()) {
+        } else if (!rooms.count(roomId)) {
             refuse("room_not_found");
-        } else if (name.empty() || name.size() > maxNameBytes) {
+        } else if (!ValidName(name)) {
             refuse("invalid_nickname");
         } else {
             const auto playerId = "p" + std::to_string(++lastPlayer);
             players.emplace(playerId, client.connection);
-            const auto result = room->second->Join(playerId, name, now);
-            if (result == JoinResult::Accepted) {
+            auto result = JoinResult::InvalidPlayer;
+            if (!Guard(roomId, now, [&](ServerRoom& room) { result = room.Join(playerId, name, now); })) {
+                players.erase(playerId);
+                Disconnect(client, now, "room error");
+            } else if (result == JoinResult::Accepted) {
                 client.playerId = playerId;
-                client.room = room->second.get();
-                log(room->first + ": " + playerId + " joined as " + name);
+                client.room = roomId;
+                log(roomId + ": " + playerId + " joined as " + name);
             } else {
                 players.erase(playerId);
                 refuse(result == JoinResult::RoomFull ? "room_full" : "match_in_progress");
@@ -375,10 +508,14 @@ private:
     {
         client.closing = true;
         client.connection->Close();
-        if (auto* room = std::exchange(client.room, nullptr)) {
-            players.erase(client.playerId);
-            log(client.playerId + " left: " + reason);
-            room->Leave(client.playerId, now);
+        if (client.playerId.empty()) {
+            return;
+        }
+        const auto playerId = std::exchange(client.playerId, {});
+        players.erase(playerId);
+        log(playerId + " left: " + reason);
+        if (const auto room = std::exchange(client.room, {}); !room.empty()) {
+            Guard(room, now, [&](ServerRoom& left) { left.Leave(playerId, now); });
         }
     }
 
@@ -386,7 +523,7 @@ private:
     {
         for (auto& [id, client] : clients) {
             if (!client.closing &&
-                now - client.lastReceived >= (client.room ? settings.idleLimit : settings.joinLimit)) {
+                now - client.lastReceived >= (client.room.empty() ? settings.joinLimit : settings.idleLimit)) {
                 Disconnect(client, now, "no messages");
             }
         }
@@ -396,7 +533,7 @@ private:
     {
         auto list = Json::array();
         for (const auto& [id, room] : rooms) {
-            list.push_back(room->Summary());
+            list.push_back(room.room->Summary());
         }
         std::lock_guard<std::mutex> lock(mutex);
         roomList = std::move(list);
@@ -405,6 +542,10 @@ private:
     const NetworkLifetime network;
     const ServerSettings settings;
     const Log log;
+    const StageAsset::ContentSource content;
+    const std::string roomPrefix = "server-", firstRoom = roomPrefix + "1";
+    MatchOptions match;
+    ServerRoom::Callbacks callbacks;
     Json modes;
 
     std::mutex mutex;
@@ -418,8 +559,8 @@ private:
     // Used by the server thread only.
     std::map<std::uint64_t, Client> clients;
     std::map<std::string, Connection> players;
-    std::uint64_t lastPlayer = 0;
-    std::map<std::string, std::unique_ptr<ServerRoom>> rooms;
+    std::uint64_t lastPlayer = 0, lastRoom = 1;
+    std::map<std::string, Room> rooms;
 
     ix::HttpServer server;
     std::thread thread;
