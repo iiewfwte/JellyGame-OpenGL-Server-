@@ -20,6 +20,8 @@ struct MatchOptions {
     std::optional<double> limitSeconds;
 };
 
+std::int64_t WallMilliseconds();
+
 // A room and its match in terms of client messages, without sockets. The server judges the match,
 // so every client joins as a guest. Calls must come from one thread.
 class ServerRoom {

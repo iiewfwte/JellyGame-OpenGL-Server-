@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JellyGame · 웹 접속 시험</title>
+<style>
+:root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #101923; color: #eaf1ff }
+body { margin: 1.5rem auto; padding: 0 1rem; max-width: 1000px; word-break: keep-all }
+h1 { font-size: 1.4rem; margin: 0 0 1rem }
+form, #lobby { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: .8rem }
+input, button { font: inherit; padding: .4rem .7rem; border-radius: .4rem; border: 1px solid #40566e; background: #1c2a39; color: inherit }
+input[type=text] { width: 10rem }
+button:not(:disabled) { cursor: pointer }
+button:disabled { opacity: .4 }
+#status { color: #7fe4c0; font-weight: 600 }
+canvas { width: 100%; height: 420px; background: #16222f; border-radius: .6rem; display: block }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .1rem 1rem; font-variant-numeric: tabular-nums }
+dt { color: #b1c2d7 }
+dd { margin: 0 }
+pre { height: 11rem; overflow: auto; padding: .8rem; background: #172432; border-radius: .6rem; white-space: pre-wrap }
+</style>
+<h1>JellyGame 웹 접속 시험</h1>
+<form id="join">
+    <label>서버 <input type="text" name="server"></label>
+    <label>방 <input type="text" name="room"></label>
+    <label>이름 <input type="text" name="nickname"></label>
+    <button>입장</button>
+    <label><input type="checkbox" name="auto"> 자동 진행</label>
+</form>
+<div id="lobby">
+    <button id="ready" disabled>준비</button>
+    <button data-mode="classic" disabled>클래식</button>
+    <button data-mode="eat_battle" disabled>잡아먹기</button>
+    <button data-mode="survival" disabled>서바이벌</button>
+    <button data-mode="color_paint" disabled>색채우기</button>
+    <span id="status" role="status">접속 전</span>
+</div>
+<canvas></canvas>
+<p>이동은 WASD 또는 방향키, 점프는 스페이스입니다. 화면은 위에서 내려다본 위치 표시이며 게임 화면이 아닙니다.</p>
+<dl id="info"></dl>
+<pre id="log"></pre>
+<script>
+'use strict';
+// 서버와 주고받는 규격은 docs/웹_접속_규격_1단계_구현_및_검증.md에 있습니다.
+// 이 페이지는 판정하지 않습니다. 입력을 보내고 서버가 보낸 상태를 그리기만 합니다.
+const $ = selector => document.querySelector(selector);
+const form = $('#join'), canvas = $('canvas'), context = canvas.getContext('2d');
+const options = new URLSearchParams(location.search);
+form.server.value = options.get('server') || '127.0.0.1:5000';
+form.room.value = options.get('room') || 'server-1';
+form.nickname.value = options.get('name') || 'WEB' + Math.floor(1000 + Math.random() * 9000);
+form.auto.checked = options.has('auto');
+
+const errors = {
+    unsupported_client: '서버와 버전이 맞지 않습니다', room_not_found: '없는 방입니다',
+    invalid_nickname: '이름을 사용할 수 없습니다', room_full: '방이 가득 찼습니다',
+    match_in_progress: '경기가 진행 중입니다'
+};
+const typeColors = ['#ff5a5a', '#5ad86b', '#5a8cff', '#4fdce0', '#e05ae0', '#f2dc4b'];
+const keys = new Set();
+// 자동 시험에서 읽을 수 있도록 결과를 남깁니다.
+const report = window.report = { results: [], states: 0, events: 0, longestGapMs: 0, errors: [] };
+
+let socket, me = '', phase = '', ready = false, voted = false, match = null, pingTimer = 0;
+
+function log(text) {
+    const box = $('#log');
+    box.textContent += `${new Date().toLocaleTimeString()}  ${text}\n`;
+    box.scrollTop = box.scrollHeight;
+}
+
+function send(message) {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify(message));
+    }
+}
+
+function forMatch(type) {
+    return { type, matchId: match.id, hostGeneration: match.generation };
+}
+
+function connect() {
+    const target = `ws://${form.server.value.trim()}/ws/jelly`;
+    const opened = socket = new WebSocket(target);
+    log(`접속: ${target}`);
+    opened.onopen = () => {
+        send({
+            type: 'join', room: form.room.value.trim(), nickname: form.nickname.value.trim(),
+            clientType: 'game', platform: 'web', hostProtocol: 1, mapVersion: 'stage9', canHost: false
+        });
+        // 서버는 10초 동안 메시지가 없으면 접속을 끊습니다.
+        pingTimer = setInterval(() => send({ type: 'ping', clientTimeMs: Date.now() }), 2000);
+    };
+    opened.onmessage = event => receive(JSON.parse(event.data), event.data.length);
+    opened.onclose = () => {
+        clearInterval(pingTimer);
+        endMatch();
+        me = phase = '';
+        socket = null;
+        log('접속 종료');
+        refresh();
+    };
+    refresh();
+}
+
+function receive(message, size) {
+    switch (message.type) {
+    case 'welcome':
+        me = message.playerId;
+        log(`입장: ${me}`);
+        updateRoom(message);
+        break;
+    case 'error':
+        report.errors.push(message.code);
+        log(`입장 거절: ${errors[message.code] || message.code}`);
+        break;
+    case 'phase_update':
+    case 'ready_update':
+        updateRoom(message);
+        break;
+    case 'vote_update':
+        voted = me in message.votes;
+        break;
+    case 'pong':
+        report.pingMs = Date.now() - message.clientTimeMs;
+        break;
+    case 'host_assigned':
+        endMatch();
+        match = {
+            id: message.matchId, generation: message.hostGeneration, config: message.config,
+            route: 0, sequence: 0, jumpId: 0, jumping: false, tick: -1, chunks: null,
+            state: null, result: null, lastState: 0, bytes: 0, since: performance.now()
+        };
+        log(`경기 배정: ${match.id} (${match.config.mode})`);
+        break;
+    default:
+        // 지난 경기에서 늦게 도착한 메시지는 버립니다.
+        if (match && message.matchId === match.id && message.hostGeneration === match.generation) {
+            receiveForMatch(message, size);
+        }
+    }
+    refresh();
+}
+
+function updateRoom(message) {
+    if (message.phase !== phase) {
+        phase = message.phase;
+        log(`단계: ${phase}`);
+        voted = false;
+    }
+    ready = message.readyPlayerIds.includes(me);
+    if (form.auto.checked && phase === 'waiting' && !ready && message.playerCount >= 2) {
+        send({ type: 'ready_vote', ready: true });
+    } else if (form.auto.checked && phase === 'voting' && !voted) {
+        voted = true;
+        send({ type: 'vote_mode', modeId: options.get('mode') || 'classic' });
+    }
+}
+
+function receiveForMatch(message, size) {
+    match.bytes += size;
+    switch (message.type) {
+    case 'route_commit':
+        match.route = message.routeVersion;
+        // 실제 게임은 맵과 화면 자료를 모두 불러온 다음 보내야 합니다.
+        send({
+            ...forMatch('world_ready'), mapVersion: match.config.mapVersion,
+            rulesVersion: match.config.rulesVersion, assetsReady: true, routesReady: true
+        });
+        break;
+    case 'match_start':
+        // 두 시각의 차이만 사용하므로 서버와 브라우저의 시계가 달라도 됩니다.
+        match.startTimer = setTimeout(() => {
+            match.inputTimer = setInterval(sendInput, 20);
+        }, Math.max(0, message.startAtMs - message.serverTimeMs));
+        break;
+    case 'snapshot_chunk':
+        collect(message);
+        break;
+    case 'world_snapshot':
+        show(message);
+        break;
+    case 'game_event':
+        ++report.events;
+        break;
+    case 'player_left':
+        log(`퇴장: ${message.playerId}`);
+        break;
+    case 'match_result':
+        finish(message);
+        break;
+    case 'match_aborted':
+        log(`경기 취소: ${message.reason}`);
+        endMatch();
+        break;
+    }
+}
+
+// 64KiB를 넘는 상태는 여러 조각으로 옵니다. 같은 틱의 조각이 모두 모여야 읽을 수 있습니다.
+function collect(part) {
+    if (!match.chunks || match.chunks.tick !== part.tick) {
+        match.chunks = { tick: part.tick, data: new Array(part.count), left: part.count };
+    }
+    const chunks = match.chunks;
+    if (chunks.data[part.index] === undefined) {
+        chunks.data[part.index] = part.data;
+        if (--chunks.left === 0) {
+            match.chunks = null;
+            show(JSON.parse(chunks.data.join('')));
+        }
+    }
+}
+
+function show(state) {
+    if (state.tick < match.tick) {
+        return;
+    }
+    const now = performance.now();
+    if (match.lastState) {
+        report.longestGapMs = Math.max(report.longestGapMs, Math.round(now - match.lastState));
+    }
+    match.lastState = now;
+    match.tick = state.tick;
+    match.state = state;
+    ++report.states;
+}
+
+function finish(result) {
+    if (match.result) {
+        return;
+    }
+    match.result = result;
+    stopInput();
+    report.results.push({ matchId: match.id, tick: result.tick, reason: result.reason, standings: result.standings });
+    log(`결과(${result.reason}): ` + result.standings.map(
+        entry => `${entry.rank}위 ${entry.playerId}${entry.playerId === me ? '(나)' : ''} ${entry.score}점`).join(', '));
+}
+
+function stopInput() {
+    clearTimeout(match.startTimer);
+    clearInterval(match.inputTimer);
+}
+
+function endMatch() {
+    if (match) {
+        stopInput();
+        match = null;
+    }
+}
+
+function sendInput() {
+    const pressed = (...codes) => codes.some(code => keys.has(code)) ? 1 : 0;
+    let x = pressed('KeyD', 'ArrowRight') - pressed('KeyA', 'ArrowLeft');
+    let y = pressed('KeyW', 'ArrowUp') - pressed('KeyS', 'ArrowDown');
+    let jump = keys.has('Space');
+    if (form.auto.checked && !x && !y) {
+        const angle = performance.now() / 1500;
+        x = Math.cos(angle);
+        y = Math.sin(angle);
+        jump = Math.floor(performance.now() / 1000) % 3 === 0;
+    }
+    // 점프 번호는 새로 누를 때만 올립니다. 서버는 번호마다 한 번만 점프합니다.
+    if (jump && !match.jumping) {
+        ++match.jumpId;
+    }
+    match.jumping = jump;
+    send({
+        ...forMatch('player_input'), version: 1, routeVersion: match.route, sequence: ++match.sequence,
+        moveX: x, moveY: y, jumpPressed: jump, jumpId: match.jumpId
+    });
+}
+
+function refresh() {
+    const inRoom = Boolean(me);
+    form.querySelector('button').disabled = Boolean(socket);
+    $('#ready').disabled = !inRoom || phase !== 'waiting';
+    $('#ready').textContent = ready ? '준비 취소' : '준비';
+    for (const button of document.querySelectorAll('[data-mode]')) {
+        button.disabled = phase !== 'voting';
+    }
+    $('#status').textContent = inRoom ? `${me} · ${phase}` : socket ? '입장 중' : '접속 전';
+}
+
+function draw() {
+    requestAnimationFrame(draw);
+    const width = canvas.width = canvas.clientWidth, height = canvas.height = canvas.clientHeight;
+    const rows = [];
+    if (match && match.state) {
+        const state = match.state, mine = state.players.find(player => player.id === me);
+        const center = (mine || state.players[0] || { position: [0, 0, 0] }).position;
+        const scale = 9;
+        // 게임 카메라와 같은 방향입니다. 화면 위쪽이 월드의 (+x, +z), 오른쪽이 (-x, +z)입니다.
+        const place = position => {
+            const x = position[0] - center[0], z = position[2] - center[2];
+            return [width / 2 + (z - x) * Math.SQRT1_2 * scale, height / 2 - (x + z) * Math.SQRT1_2 * scale];
+        };
+        const circle = (position, radius, color) => {
+            const [x, y] = place(position);
+            context.beginPath();
+            context.arc(x, y, radius, 0, Math.PI * 2);
+            context.fillStyle = color;
+            context.fill();
+            return [x, y];
+        };
+        for (const tile of state.tiles || []) {
+            circle(tile.position, 14, '#33485e');
+        }
+        for (const jelly of state.jellies) {
+            circle(jelly.position, 4, jelly.tint ? `rgb(${jelly.tint})` : typeColors[jelly.type] || '#dddddd');
+        }
+        context.textAlign = 'center';
+        for (const player of state.players) {
+            const [x, y] = circle(player.position, 7 + player.level * 2, `rgb(${player.renderedColor})`);
+            context.strokeStyle = player.id === me ? '#ffffff' : '#8aa0b8';
+            context.lineWidth = 2;
+            context.stroke();
+            context.fillStyle = '#ffffff';
+            context.fillText(player.name, x, y - 14 - player.level * 2);
+            rows.push([player.name + (player.id === me ? ' (나)' : ''),
+                `점수 ${player.score}, Lv.${player.level}, 위치 ${player.position.map(value => value.toFixed(1)).join(', ')}` +
+                `, 반영된 입력 ${player.lastSequence}`]);
+        }
+        rows.unshift(['경기', `${match.id} · ${state.mode} · 틱 ${state.tick}`]);
+        rows.push(['상태 수신', `최대 간격 ${report.longestGapMs}ms, 평균 ` +
+            `${(match.bytes * 8 / Math.max(1, match.lastState - match.since) / 1000).toFixed(2)}Mbps, 왕복 ${report.pingMs ?? '-'}ms`]);
+    }
+    const info = $('#info');
+    info.replaceChildren(...rows.flatMap(([name, value]) => {
+        const term = document.createElement('dt'), detail = document.createElement('dd');
+        term.textContent = name;
+        detail.textContent = value;
+        return [term, detail];
+    }));
+}
+
+form.onsubmit = event => {
+    event.preventDefault();
+    connect();
+};
+$('#ready').onclick = () => send({ type: 'ready_vote', ready: !ready });
+for (const button of document.querySelectorAll('[data-mode]')) {
+    button.onclick = () => send({ type: 'vote_mode', modeId: button.dataset.mode });
+}
+addEventListener('keydown', event => {
+    if (event.target.tagName !== 'INPUT') {
+        keys.add(event.code);
+        if (match && ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) {
+            event.preventDefault();
+        }
+    }
+});
+addEventListener('keyup', event => keys.delete(event.code));
+addEventListener('blur', () => keys.clear());
+draw();
+if (form.auto.checked) {
+    connect();
+}
+</script>

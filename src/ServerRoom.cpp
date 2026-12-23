@@ -16,16 +16,16 @@ constexpr const char* serverId = "server";
 constexpr std::uint64_t routeVersion = 1;
 constexpr std::size_t maxChatBytes = 200;
 
-std::int64_t WallMilliseconds()
-{
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
 OutgoingMessage Pack(const Json& message)
 {
     return {std::make_shared<const std::vector<std::string>>(1, message.dump()), false};
 }
+}
+
+std::int64_t WallMilliseconds()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 ServerRoom::ServerRoom(RoomSettings settings, std::uint32_t seed, StageAsset::ContentSource content,

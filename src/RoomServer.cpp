@@ -204,6 +204,9 @@ private:
         if (get && path == "/api/modes") {
             return Respond(200, "OK", modes);
         }
+        if (get && path == "/api/time") {
+            return Respond(200, "OK", {{"serverTimeMs", WallMilliseconds()}});
+        }
         if (path == "/api/rooms" && get) {
             std::lock_guard<std::mutex> lock(mutex);
             return Respond(200, "OK", {{"rooms", roomList}});
@@ -477,9 +480,14 @@ private:
             client.connection->Send({std::make_shared<const std::vector<std::string>>(1, body.dump()), false});
             Disconnect(client, now, code);
         };
-        const auto roomId = message.at("room").get<std::string>();
-        const auto name = message.at("nickname").get<std::string>();
-        if (message.at("hostProtocol") != 1 || message.at("mapVersion") != "stage9") {
+        const auto text = [&](const char* key) {
+            const auto field = message.find(key);
+            return field != message.end() && field->is_string() ? field->get<std::string>() : std::string();
+        };
+        const auto roomId = text("room");
+        const auto name = text("nickname");
+        const auto protocol = message.find("hostProtocol");
+        if (protocol == message.end() || *protocol != 1 || text("mapVersion") != "stage9") {
             refuse("unsupported_client");
         } else if (!rooms.count(roomId)) {
             refuse("room_not_found");

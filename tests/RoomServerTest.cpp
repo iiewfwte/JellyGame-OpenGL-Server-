@@ -676,6 +676,10 @@ void Refusals(const ContentSource& content)
     Check(Json::parse(get("/api/modes")->body) == Json::parse(R"({"modes":[{"id":"classic"}]})"), "Wrong modes");
     auto rooms = Json::parse(get("/api/rooms")->body).at("rooms");
     Check(rooms.size() == 1 && rooms[0].at("id") == "server-1" && rooms[0].at("joinable") == true, "Wrong rooms");
+    const auto clock = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto serverTime = Json::parse(get("/api/time?t=1")->body).at("serverTimeMs").get<std::int64_t>();
+    Check(serverTime >= clock && serverTime < clock + 5000, "Wrong time");
     Check(get("/")->statusCode == 404 && get("/..%2fplay.json")->statusCode == 404, "Unknown path served");
 
     bool refused = false;
@@ -695,6 +699,25 @@ void Refusals(const ContentSource& content)
     unknownRoom.Join("RAW", "missing");
     Check(unknownRoom.Next("error").at("code") == "room_not_found", "Joined a missing room");
     Wait([&] { return unknownRoom.Closed() && silent.Closed(); }, "refused clients closed");
+
+    const Json complete{{"type", "join"}, {"room", "server-1"}, {"nickname", "WEB"}, {"hostProtocol", 1},
+        {"mapVersion", "stage9"}};
+    const std::pair<const char*, const char*> required[]{{"room", "room_not_found"}, {"nickname", "invalid_nickname"},
+        {"hostProtocol", "unsupported_client"}, {"mapVersion", "unsupported_client"}};
+    for (const auto& [field, code] : required) {
+        for (const bool missing : {true, false}) {
+            auto join = complete;
+            if (missing) {
+                join.erase(field);
+            } else {
+                join[field] = Json::array();
+            }
+            Raw client(port);
+            client.Send(join);
+            Check(client.Next("error").at("code") == code, std::string("Wrong refusal: ") + field);
+            Wait([&] { return client.Closed(); }, "incomplete join closed");
+        }
+    }
 
     // Broken messages change nothing.
     Raw a(port);
