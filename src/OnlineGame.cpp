@@ -18,8 +18,8 @@ std::string Nickname()
 }
 }
 
-OnlineGame::OnlineGame(ClientSessionController& sessions, StageAsset::ContentSource content)
-    : sessions(sessions), content(std::move(content)), nickname(Nickname())
+OnlineGame::OnlineGame(ClientSessionController& sessions, StageAsset::ContentSource content, StartServer startServer)
+    : sessions(sessions), content(std::move(content)), startServer(std::move(startServer)), nickname(Nickname())
 {
 }
 
@@ -27,6 +27,8 @@ void OnlineGame::Disconnect(std::string reason)
 {
     match.reset();
     transport.reset();
+    hosted = {};
+    hostedAddresses.clear();
     sessions.StopSession();
     server = 0;
     seen.clear();
@@ -63,9 +65,23 @@ void OnlineGame::Act(const std::string& action, TimePoint now)
         Disconnect({});
         panel.active = !exit;
     } else if (!transport) {
-        if (action == "list") {
+        if (action == "list" || (action == "host" && startServer)) {
+            auto target = address;
+            if (action == "host") {
+                try {
+                    hosted = startServer();
+                } catch (const std::exception& error) {
+                    notice = error.what();
+                    return;
+                }
+                const auto port = ":" + std::to_string(hosted.port);
+                for (const auto& lan : LanAddresses()) {
+                    hostedAddresses += (hostedAddresses.empty() ? "" : "  ") + lan + port;
+                }
+                target = "127.0.0.1" + port;
+            }
             try {
-                transport = std::make_unique<RoomTransport>(address);
+                transport = std::make_unique<RoomTransport>(target);
             } catch (const std::invalid_argument&) {
                 notice = "CHECK LAN IP AND PORT";
                 return;
@@ -148,6 +164,9 @@ void OnlineGame::Receive(const NetworkEvent& event, TimePoint now)
             }
         }
         notice = rooms.empty() ? "NO OPEN ROOMS" : "";
+        if (hosted.server) {
+            Act("join", now);
+        }
     } else if (event.socket != server) {
         if (match) {
             try {
@@ -263,6 +282,9 @@ void OnlineGame::Show()
         button("clear", "CLEAR");
         button("name", nickname);
         button("list", "ROOMS", true);
+        if (startServer) {
+            button("host", "HOST");
+        }
     } else if (localId.empty()) {
         panel.title = "SELECT ROOM";
         panel.detail = rooms.empty() ? address : rooms.at(roomIndex);
@@ -278,6 +300,9 @@ void OnlineGame::Show()
         panel.title = room + "  /  " + phase;
         panel.detail = nickname + "  " + mode;
         if (phase == "waiting") {
+            if (!hostedAddresses.empty()) {
+                panel.detail = hostedAddresses;
+            }
             button("ready", ready ? "CANCEL READY" : "READY", ready);
         } else if (phase == "voting") {
             for (const auto& id : modes) {
@@ -319,6 +344,11 @@ void OnlineGame::Update(TimePoint now, const StageTwo::Input& input, bool assets
 {
     if (!panel.active && panel.action.empty()) {
         return;
+    }
+    // Preparing the graphics blocks this thread. The server is not silent then, nobody listens to it.
+    const auto blocked = now - std::exchange(lastUpdate, now);
+    if (panel.loading && blocked > 1s) {
+        lastReply += blocked;
     }
     try {
         if (!panel.action.empty()) {

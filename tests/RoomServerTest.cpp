@@ -54,7 +54,8 @@ ServerSettings Settings()
 
 // The app's own online code, without a window.
 struct App {
-    App(const ContentSource& content, const Json& play) : sessions(play), game(sessions, content) {}
+    App(const ContentSource& content, const Json& play, StageFive::StartServer startServer = {})
+        : sessions(play), game(sessions, content, std::move(startServer)) {}
 
     void Step(StageTwo::Input input = {})
     {
@@ -185,6 +186,93 @@ void TwoApps(const ContentSource& content, const Json& play)
         b.Press("room");
         until([&] { return both([](App& app) { return app.game.panel.title == "server-1  /  waiting"; }); }, "lobby");
     }
+}
+
+// One app opens a room by itself and plays in it as an ordinary client.
+void HostingApp(const ContentSource& content, const Json& play)
+{
+    auto settings = Settings();
+    settings.maxRooms = 1;
+    const auto start = [&] {
+        const auto server = std::make_shared<RoomServer>(content, settings);
+        settings.port = server->Port();
+        return StageFive::HostedServer{server, server->Port()};
+    };
+    App host(content, play, start), other(content, play, start), guest(content, play);
+    const auto open = [](App& app) {
+        app.game.panel.action = "open";
+        app.Step();
+    };
+    const auto title = [](App& app, const std::string& text) { return app.game.panel.title == text; };
+    const auto until = [&](const auto& condition, const std::string& description) {
+        Wait([&] {
+            host.Step();
+            guest.Step();
+            return condition();
+        }, description + " / " + host.game.panel.title + " " + host.game.panel.notice + " / " +
+            guest.game.panel.title + " " + guest.game.panel.notice);
+    };
+    const auto begin = [&] {
+        guest.EnterRoom(settings.port);
+        host.Press("ready");
+        guest.Press("ready");
+        until([&] { return title(host, "server-1  /  voting") && title(guest, "server-1  /  voting"); }, "voting");
+        host.Press("classic");
+        guest.Press("classic");
+        until([&] { return host.game.panel.playing && guest.game.panel.playing; }, "match start");
+    };
+    open(guest);
+    Check(std::none_of(guest.game.panel.buttons.begin(), guest.game.panel.buttons.end(),
+        [](const auto& button) { return button.action == "host"; }), "Hosting offered without a server");
+    guest.Press("back");
+
+    open(host);
+    host.Press("host");
+    host.Until([&] { return title(host, "server-1  /  waiting"); }, "own room");
+    const auto addresses = StageFive::LanAddresses();
+    Check(addresses.empty() || host.game.panel.detail.find(addresses.front() + ":" + std::to_string(settings.port)) == 0,
+        "Address for others missing: " + host.game.panel.detail);
+
+    // The port is taken now. That must not disturb the app or the open room.
+    open(other);
+    other.Press("host");
+    Check(title(other, "LAN SERVER") && other.game.panel.notice.find("not available") != std::string::npos,
+        "Second server on one port: " + other.game.panel.notice);
+
+    begin();
+    Check(!host.game.Stats().directSent && !guest.game.Stats().directSent, "An app judged the match");
+    until([&] { return title(host, "RESULTS") && title(guest, "RESULTS"); }, "results");
+    Check(Encode(*host.sessions.Snapshot()->result) == Encode(*guest.sessions.Snapshot()->result), "Different results");
+    guest.Press("back");
+    guest.Press("back");
+    host.Press("room");
+    host.Until([&] { return title(host, "server-1  /  waiting"); }, "lobby");
+
+    // Leaving stops the server, even during a match. The room can be opened again at once.
+    settings.matchSeconds = 60;
+    host.Press("back");
+    host.Press("host");
+    host.Until([&] { return title(host, "server-1  /  waiting"); }, "room opened again");
+    begin();
+    const auto left = Clock::now();
+    host.Press("back");
+    const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - left);
+    Check(title(host, "LAN SERVER"), "Host still in the room");
+    guest.Until([&] { return !guest.game.panel.playing && guest.game.panel.notice == "CONNECTION LOST"; }, "room closed");
+    const auto opening = Clock::now();
+    host.Press("host");
+    std::cout << "hosted server stopped in " << time.count() << " ms, started in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - opening).count() << " ms\n";
+    host.Until([&] { return title(host, "server-1  /  waiting"); }, "room after a match");
+
+    // Android stops the app in the background, so the room must end before that.
+    begin();
+    host.game.Background();
+    Check(title(host, "LAN SERVER") && host.game.panel.notice == "SESSION INTERRUPTED", "Room kept in the background");
+    guest.Until([&] { return !guest.game.panel.playing && guest.game.panel.notice == "CONNECTION LOST"; },
+        "room closed in the background");
+    host.Press("host");
+    host.Until([&] { return title(host, "server-1  /  waiting"); }, "room after returning");
 }
 
 // A client that speaks the protocol directly.
@@ -776,6 +864,26 @@ void NextMatchFromResults(const ContentSource& content, const Json& play)
     }
 }
 
+// A phone can be silent for longer than the idle limit while it prepares its graphics.
+void SlowLoading(const ContentSource& content)
+{
+    auto settings = Settings();
+    settings.idleLimit = 1s;
+    settings.matchSeconds = 60;
+    RoomServer server(content, settings);
+    Raw a(server.Port()), b(server.Port());
+    a.Welcome();
+    b.Welcome();
+    const auto assignment = Assign(a, b);
+    std::this_thread::sleep_for(2500ms);
+    a.Send(ForMatch(assignment, "world_ready"));
+    b.Send(ForMatch(assignment, "world_ready"));
+    a.Next("match_start");
+    b.Next("match_start");
+    // The limit applies again during the match.
+    Wait([&] { return a.Closed() && b.Closed(); }, "silent players removed from the match");
+}
+
 void Interruptions(const ContentSource& content)
 {
     auto settings = Settings();
@@ -865,6 +973,7 @@ int main(int argc, char** argv)
             NextMatchFromResults(content, play);
         } else if (part == "messages") {
             Refusals(content);
+            SlowLoading(content);
             Interruptions(content);
         } else if (part == "modes") {
             FourModes(content, play);
@@ -872,6 +981,8 @@ int main(int argc, char** argv)
             Rooms(content);
         } else if (part == "isolation") {
             Isolation(root);
+        } else if (part == "hosting") {
+            HostingApp(content, play);
         } else if (part == "unread") {
             UnreadStates(content);
         } else {

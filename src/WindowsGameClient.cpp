@@ -9,6 +9,9 @@
 #ifdef JELLYGAME_MULTIPLAYER
 #include "OnlineGame.h"
 #endif
+#ifdef JELLYGAME_HOSTING
+#include "HostInApp.h"
+#endif
 #include "GameScenarioChecks.h"
 #include "OpenGlWorldRenderer.h"
 #include "OpenGlUiRenderer.h"
@@ -367,7 +370,11 @@ int RenderPlay(const fs::path& root, const Json& scene, const fs::path& capture,
 #ifdef JELLYGAME_MULTIPLAYER
     std::optional<StageFive::OnlineGame> online;
     if (presentation && capture.empty() && snapshots.empty() && !hostReplay) {
-        online.emplace(sessions, StageAsset::ContentSource(root));
+        StageFive::StartServer startServer;
+#ifdef JELLYGAME_HOSTING
+        startServer = StageFive::HostInApp(StageAsset::ContentSource(root));
+#endif
+        online.emplace(sessions, StageAsset::ContentSource(root), std::move(startServer));
         presentation->SyncOnline(online->panel, scene.at("font"));
     }
 #endif

@@ -1,8 +1,5 @@
 add_executable(JellyGameServer ServerMain.cpp)
 target_link_libraries(JellyGameServer PRIVATE JellyGameServerCore)
-if(WIN32)
-    target_link_libraries(JellyGameServer PRIVATE winmm)
-endif()
 if(MINGW)
     target_link_options(JellyGameServer PRIVATE -municode)
 endif()

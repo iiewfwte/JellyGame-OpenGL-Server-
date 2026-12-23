@@ -3,10 +3,21 @@
 #include "OnlinePanel.h"
 #include "OnlineMatch.h"
 
+#include <functional>
+
 namespace StageFive {
+// A room server that runs inside this app. Releasing it stops the server.
+struct HostedServer {
+    std::shared_ptr<void> server;
+    int port = 0;
+};
+// Throws if the server cannot start.
+using StartServer = std::function<HostedServer()>;
+
 class OnlineGame {
 public:
-    OnlineGame(ClientSessionController& sessions, StageAsset::ContentSource content);
+    // Without startServer the app can only join the servers of others.
+    OnlineGame(ClientSessionController& sessions, StageAsset::ContentSource content, StartServer startServer = {});
     void Update(TimePoint now, const StageTwo::Input& input, bool assetsReady, const StageTwo::EventSink& report);
     void UpdateUnfocused(TimePoint now, bool assetsReady);
     void Background();
@@ -24,6 +35,9 @@ private:
 
     ClientSessionController& sessions;
     StageAsset::ContentSource content;
+    StartServer startServer;
+    HostedServer hosted;
+    std::string hostedAddresses;
     std::unique_ptr<RoomTransport> transport;
     SocketId server = 0;
     std::unique_ptr<OnlineMatch> match;
@@ -32,7 +46,7 @@ private:
     std::set<std::pair<std::string, Counter>> seen;
     std::size_t roomIndex = 0;
     bool ready = false, pending = false;
-    TimePoint nextPing{}, lastReply{};
+    TimePoint nextPing{}, lastReply{}, lastUpdate{};
     std::optional<std::int64_t> outstandingPing;
     std::chrono::milliseconds transit{};
 };

@@ -9,6 +9,8 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <timeapi.h>
 #endif
 
 #include <ixwebsocket/IXHttpServer.h>
@@ -45,6 +47,14 @@ struct NetworkLifetime {
     }
     ~NetworkLifetime() { ix::uninitNetSystem(); }
 };
+
+#ifdef _WIN32
+// The default timer wakes threads up to 16 ms late, close to a whole 20 ms step.
+struct FineTimer {
+    FineTimer() { timeBeginPeriod(1); }
+    ~FineTimer() { timeEndPeriod(1); }
+};
+#endif
 
 // The library shares the address on Windows, where a second server would then bind the same port
 // without an error and take some of the connections.
@@ -530,7 +540,8 @@ private:
     void CheckClients(TimePoint now)
     {
         for (auto& [id, client] : clients) {
-            if (!client.closing &&
+            // A phone can be silent while it prepares its graphics. The loading limit of the room covers that.
+            if (!client.closing && (client.room.empty() || !rooms.at(client.room).room->Loading()) &&
                 now - client.lastReceived >= (client.room.empty() ? settings.joinLimit : settings.idleLimit)) {
                 Disconnect(client, now, "no messages");
             }
@@ -548,6 +559,9 @@ private:
     }
 
     const NetworkLifetime network;
+#ifdef _WIN32
+    const FineTimer timer;
+#endif
     const ServerSettings settings;
     const Log log;
     const StageAsset::ContentSource content;

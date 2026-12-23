@@ -334,6 +334,10 @@ void Round(const ContentSource& content, const Json& scene, Json config, const s
     room.Both(route);
     until([&] { return room.loaded.count("host"); }, "Host not ready");
     Check(!room.loaded.count("guest"), "Ready before GPU assets");
+    // Preparing the graphics can block a phone for longer than the server timeout.
+    now += 7s;
+    step();
+    Check(a.panel.loading && b.panel.loading, "Own loading time taken for a lost server / " + b.panel.notice);
     graphics = true;
     until([&] { return room.loaded.size() == 2; }, "Guest not ready");
 

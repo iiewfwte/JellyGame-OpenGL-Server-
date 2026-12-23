@@ -1,14 +1,6 @@
 #include "RoomServer.h"
 #include "RoomTransport.h"
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <timeapi.h>
-#endif
-
 #include <atomic>
 #include <charconv>
 #include <csignal>
@@ -23,14 +15,6 @@ void Interrupt(int)
 {
     interrupted = true;
 }
-
-#ifdef _WIN32
-// The default timer wakes threads up to 16 ms late, close to a whole 20 ms step.
-struct FineTimer {
-    FineTimer() { timeBeginPeriod(1); }
-    ~FineTimer() { timeEndPeriod(1); }
-};
-#endif
 
 struct Usage {
 };
@@ -88,9 +72,6 @@ int main(int argc, char** argv)
         if (content.empty()) {
             content = FindContent(std::filesystem::absolute(argv[0]));
         }
-#ifdef _WIN32
-        const FineTimer timer;
-#endif
         std::signal(SIGINT, Interrupt);
         std::signal(SIGTERM, Interrupt);
 
